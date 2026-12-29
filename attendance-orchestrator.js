@@ -7,6 +7,7 @@ const { openContextMenu, selectTimeCorrectionItem, closePanelIfOpen, clickSubmit
 const { ATTEMPTS_PER_REASON, retryDelayMs } = require("./attendance-constants");
 const { loadOutdoorDutyDates, buildReasonPriorityForDate } = require("./outdoor-duty-dates");
 const { takeStepScreenshot } = require("./reporting");
+const { logPageState } = require("./trace");
 
 // Use IST to decide whether to include the previous month (days 1–4).
 function buildMonthContexts() {
@@ -54,11 +55,22 @@ async function runMonthContext(page, monthContext, outdoorDutyDates) {
   await reloadForContext();
   const absentDates = await findAbsentDates(page);
   const scanned = (findAbsentDates.lastScan || []).map(r => ({ ...r, monthContext }));
+  // A month always has dated rows. None means the page did not load, which must
+  // not be reported as "no absent days".
+  if (scanned.length === 0) {
+    const state = await logPageState(page, "no attendance rows");
+    throw new Error(`Attendance page did not load — got ${state.summary}`);
+  }
   if (absentDates.length === 0) {
     console.log(`✅ No absent days to regularize in ${monthContext} month`);
     return { succeeded: [], failed: [], scanned };
   }
   console.log(`📋 ${absentDates.length} absent day(s): ${absentDates.join(", ")}`);
+
+  if (process.env.DARWINBOX_LOOK_ONLY) {
+    console.log("👀 Look-only — nothing submitted");
+    return { succeeded: [], failed: [], scanned, wouldSubmit: absentDates };
+  }
 
   const results = { succeeded: [], failed: [] };
   for (const date of absentDates) {
@@ -134,13 +146,14 @@ async function processDate(page, date, reloadView, outdoorDutyDates, monthContex
 async function regularizeAttendance(page) {
   const outdoorDutyDates = loadOutdoorDutyDates();
   const monthContexts    = buildMonthContexts();
-  const overall          = { succeeded: [], failed: [], scanned: [], monthContexts };
+  const overall          = { succeeded: [], failed: [], scanned: [], wouldSubmit: [], monthContexts };
 
   for (const monthContext of monthContexts) {
     const results = await runMonthContext(page, monthContext, outdoorDutyDates);
     overall.succeeded.push(...results.succeeded.map(d => `${d} (${monthContext})`));
     overall.failed.push(...results.failed.map(d => `${d} (${monthContext})`));
     overall.scanned.push(...(results.scanned || []));
+    overall.wouldSubmit.push(...(results.wouldSubmit || []));
   }
 
   logOverallSummary(overall);

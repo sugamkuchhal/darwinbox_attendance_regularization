@@ -2,6 +2,7 @@ const { chromium } = require("playwright");
 const { DARWINBOX_URL, USERNAME, PASSWORD } = require("./config");
 const { sleep, redactUrl } = require("./utils");
 const { getTotpCodes } = require("./mfa");
+const { traceContext, logPageState, redactPageText } = require("./trace");
 
 // ─── Browser setup ────────────────────────────────────────────────────────────
 
@@ -44,6 +45,7 @@ async function newHardenedContext(browser) {
     userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
   });
   await context.addInitScript(KILL_WEBAUTHN);
+  traceContext(context);
   return context;
 }
 
@@ -53,9 +55,13 @@ async function launchBrowser() {
     userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
   });
   await context.addInitScript(KILL_WEBAUTHN);
+  traceContext(context);
   const page = await context.newPage();
   return { browser, page };
 }
+
+const EMAIL_SEL    = 'input[type="email"], input[name="loginfmt"]';
+const PASSWORD_SEL = 'input[type="password"], input[name="passwd"], #i0118';
 
 // ─── Login steps ──────────────────────────────────────────────────────────────
 
@@ -84,12 +90,38 @@ async function clickSsoButton(page) {
   console.warn("⚠️ No SSO button found — may already be on Microsoft login");
 }
 
+// After the email, Microsoft shows either the password box or "Choose a way to
+// sign in". On the latter, pick the password option once.
+async function waitForPasswordBox(page) {
+  const deadline = Date.now() + 15000;
+  let choseMethod = false;
+  while (Date.now() < deadline) {
+    if (await page.locator(PASSWORD_SEL).first().isVisible().catch(() => false)) return;
+    if (!choseMethod) {
+      const picked = await clickByText(page, "^use (my|your) password$").catch(() => null);
+      if (picked) {
+        choseMethod = true;
+        console.log(`🔑 "Choose a way to sign in" shown — clicked "${picked}"`);
+      }
+    }
+    await sleep(500);
+  }
+  const state = await logPageState(page, "no password box");
+  throw new Error(`Password box did not appear — got ${state.summary}`);
+}
+
 async function enterCredentials(page) {
   console.log("📧 Entering email...");
-  await page.fill('input[type="email"], input[name="loginfmt"]', USERNAME);
+  try {
+    await page.waitForSelector(EMAIL_SEL, { timeout: 30000 });
+  } catch (_) {
+    const state = await logPageState(page, "no email box");
+    throw new Error(`Sign-in page did not appear — got ${state.summary}`);
+  }
+  await page.fill(EMAIL_SEL, USERNAME);
   await sleep(500);
   await page.click('input[type="submit"], button[type="submit"]', { timeout: 5000 }).catch(() => {});
-  await page.waitForSelector('input[type="password"], input[name="passwd"], #i0118', { timeout: 15000 });
+  await waitForPasswordBox(page);
 
   console.log("🔑 Entering password...");
   await page.fill('input[type="password"], input[name="passwd"], #i0118', PASSWORD);
@@ -203,9 +235,9 @@ async function dumpPage(page, label) {
     }))
     .catch(() => null);
   if (!info) return;
-  console.log(`🔍 [${label}] title="${info.title}"`);
-  console.log(`🔍 [${label}] text="${info.text}"`);
-  info.els.forEach((e) => console.log(`   ${e}`));
+  console.log(`🔍 [${label}] title="${redactPageText(info.title)}"`);
+  console.log(`🔍 [${label}] text="${redactPageText(info.text)}"`);
+  info.els.forEach((e) => console.log(`   ${redactPageText(e)}`));
 }
 
 const OTC_SEL =
@@ -300,6 +332,10 @@ async function resolveAuth(page, opts = {}) {
     // 2. Password entry. This can appear mid-flow, not just at the start —
     // choosing "Use my password" on the passkey screen lands back here.
     if (state.pwd) {
+      // Never retry a password Microsoft has rejected — repeats can lock the account.
+      if (/password is incorrect|incorrect (account|password)|account has been locked/i.test(state.text)) {
+        throw new Error("Microsoft rejected the saved password");
+      }
       if (pwdTried >= 2) throw new Error("Password was not accepted");
       pwdTried++;
       console.log("🔑 Password field present — filling");
@@ -413,4 +449,4 @@ async function login(page) {
   await verifyLogin(page);
 }
 
-module.exports = { launchBrowser, login, newHardenedContext, enterCredentials, resolveAuth };
+module.exports = { KILL_WEBAUTHN, launchBrowser, login, newHardenedContext, enterCredentials, resolveAuth };

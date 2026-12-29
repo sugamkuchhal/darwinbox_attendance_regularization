@@ -1,12 +1,16 @@
-// Approves all pending tasks (Leave Requests + Time Corrections) in the Darwinbox Task Box.
+// Approves pending Leave, Time Correction, Optional Holiday and Work From Home tasks in the Darwinbox Task Box.
 // Assumes the browser is already logged in (login() has been called).
 
 const { DARWINBOX_URL } = require("./config");
 const { sleep } = require("./utils");
 const { takeStepScreenshot } = require("./reporting");
+const { logPageState } = require("./trace");
 
 const LEAVE_REQUESTS_TABLE      = "table#core_taskbox_tasks";
-const TABLE_LOAD_TIMEOUT_MS     = 15000;
+// One slow script on the page can hold up "domcontentloaded" for 30s+ although
+// the page is usable. Continue once it is received, then wait for the table.
+const PAGE_LOAD                 = { waitUntil: "commit", timeout: 60000 };
+const TABLE_LOAD_TIMEOUT_MS     = 60000;
 const TAB_SWITCH_TIMEOUT_MS     = 10000;
 const APPROVE_RENDER_TIMEOUT_MS = 10000;
 
@@ -24,10 +28,22 @@ async function countButtons(page, selector) {
   return page.evaluate((sel) => document.querySelectorAll(sel).length, selector);
 }
 
+// Total pending across all pages, from "1 - 10 of 12 Records". The page only
+// shows 10, so the button count alone does not drop when a page refills.
+async function countPending(page, selector) {
+  const onPage = await countButtons(page, selector);
+  if (onPage === 0) return 0;
+  const total = await page.evaluate(() => {
+    const m = (document.body.innerText || "").match(/\d+\s*-\s*\d+\s+of\s+(\d+)\s+Records/i);
+    return m ? Number(m[1]) : 0;
+  });
+  return Math.max(onPage, total);
+}
+
 // Extract employee name and request type from the first row containing an approve button.
-async function extractFirstRowInfo(page, approveSelector) {
-  return page.evaluate((sel) => {
-    const btn = document.querySelector(sel);
+async function extractFirstRowInfo(page, approveSelector, index = 0) {
+  return page.evaluate(({ sel, index }) => {
+    const btn = document.querySelectorAll(sel)[index];
     if (!btn) return null;
     const row = btn.closest("tr");
     if (!row) return null;
@@ -43,7 +59,7 @@ async function extractFirstRowInfo(page, approveSelector) {
     const byHeader = {};
     heads.forEach((h, i) => { if (h && cells[i]) byHeader[h] = cells[i]; });
     return { byHeader, cells: cells.filter((t) => t.length > 0) };
-  }, approveSelector);
+  }, { sel: approveSelector, index });
 }
 
 // Prefer named columns (Employee Name / Type / Applied For) over cell position,
@@ -88,9 +104,23 @@ async function tryClickTab(page, tabName) {
   }, tabName);
 }
 
+// The sidebar tabs render after the table. Without this wait, a slow page looks
+// the same as "tab absent, nothing pending". A page that finishes loading with
+// no tabs is taken as empty; one that never finishes is an error.
+async function waitForTabs(page) {
+  const hasTabs = () =>
+    (document.querySelector("#dbx_vertical_tabs")?.shadowRoot?.querySelectorAll("DBX-DS-TAB").length || 0) > 0;
+  const ready = await page.waitForFunction(hasTabs, undefined, { timeout: TABLE_LOAD_TIMEOUT_MS })
+    .then(() => true).catch(() => false);
+  if (ready) return;
+  const state = await page.evaluate(() => document.readyState).catch(() => "unknown");
+  if (state !== "complete") throw new Error("Task Box did not finish loading");
+}
+
 // Ensure we are on the given tab and its data has loaded.
 // Returns false if the tab is not present in the sidebar (0 pending = tab hidden).
 async function ensureTab(page, tabName, categoryValue, approveSelector) {
+  await waitForTabs(page);
   const current = await getCurrentCategory(page);
   if (current !== categoryValue) {
     const clicked = await tryClickTab(page, tabName);
@@ -121,13 +151,15 @@ async function approveCategory(page, { tabName, categoryValue, approveSelector, 
   console.log(`\n🔍 Checking ${label}...`);
 
   // Always start from a fresh Task Box load so prior navigation state doesn't matter.
-  await page.goto(`${DARWINBOX_URL}/tasksApi/GetTasks`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${DARWINBOX_URL}/tasksApi/GetTasks`, PAGE_LOAD);
 
   const tableExists = await page.waitForSelector(LEAVE_REQUESTS_TABLE, { timeout: TABLE_LOAD_TIMEOUT_MS })
     .then(() => true).catch(() => false);
 
   if (!tableExists) {
-    console.log(`✅ Task Box empty — no ${label} to approve`);
+    const state = await logPageState(page, "no task table");
+    if (state.blocked || state.unfinished) throw new Error(`Task Box did not load — got ${state.summary}`);
+    console.log(`⚠️ No task table on the page — no ${label} approved (Task Box is empty, or did not load)`);
     return { approved: 0, failed: 0 };
   }
 
@@ -137,22 +169,42 @@ async function approveCategory(page, { tabName, categoryValue, approveSelector, 
     return { approved: 0, failed: 0 };
   }
 
-  const initialCount = await countButtons(page, approveSelector);
+  const initialCount = await countPending(page, approveSelector);
   if (initialCount === 0) {
     console.log(`✅ No pending ${label}`);
     return { approved: 0, failed: 0 };
   }
 
   console.log(`📋 ${initialCount} pending ${label}`);
+  if (process.env.DARWINBOX_LOOK_ONLY) {
+    const pending = [];
+    const shown = await countButtons(page, approveSelector);
+    for (let i = 0; i < shown; i++) {
+      pending.push(formatRow(await extractFirstRowInfo(page, approveSelector, i)) || "unknown");
+    }
+    console.log(`👀 Look-only — nothing approved. ${initialCount} pending, first page shows ${pending.length}`);
+    return { approved: 0, failed: 0, pending, total: initialCount };
+  }
+
   const results = { approved: 0, failed: 0, records: [], failedRecords: [] };
 
   while (true) {
-    const countBefore = await countButtons(page, approveSelector);
+    const countBefore = await countPending(page, approveSelector);
     if (countBefore === 0) break;
 
     const rowInfo = await extractFirstRowInfo(page, approveSelector);
     const rowLabel = formatRow(rowInfo) || "unknown";
     console.log(`\n   🖊️  Approving: ${rowLabel} (${countBefore} remaining)...`);
+
+    // Time Correction and Work From Home share one approve button, so check the
+    // row really belongs to this tab before acting on it.
+    const isWfhRow = (rowInfo?.cells || []).some((c) => /^work from home$/i.test(c));
+    if (isWfhRow !== (categoryValue === "wfh_request")) {
+      console.warn(`   ⚠️ Row does not belong under ${tabName} — stopping`);
+      results.failed++;
+      results.failedRecords.push(`${rowLabel} — did not match ${tabName}`);
+      break;
+    }
 
     try {
       const btn = page.locator(approveSelector).first();
@@ -167,7 +219,7 @@ async function approveCategory(page, { tabName, categoryValue, approveSelector, 
     }
 
     await sleep(2000);
-    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.reload(PAGE_LOAD);
 
     const tableFound = await page.waitForSelector(LEAVE_REQUESTS_TABLE, { timeout: TABLE_LOAD_TIMEOUT_MS })
       .then(() => true).catch(() => false);
@@ -187,7 +239,7 @@ async function approveCategory(page, { tabName, categoryValue, approveSelector, 
       break;
     }
 
-    const countAfter = await countButtons(page, approveSelector);
+    const countAfter = await countPending(page, approveSelector);
     if (countAfter < countBefore) {
       const delta = countBefore - countAfter;
       console.log(`   ✅ Approved (${delta} removed, ${countAfter} remaining)`);
@@ -229,11 +281,19 @@ async function approveAllLeaveRequests(page) {
     label: "optional holiday requests",
   });
 
-  console.log(`\n✅ Task approvals done. Leave: ${leaveResult.approved} approved. Time Correction: ${tcResult.approved} approved. Optional Holiday: ${ohResult.approved} approved.`);
+  const wfhResult = await approveCategory(page, {
+    tabName: "Work From Home Requests",
+    categoryValue: "wfh_request",
+    approveSelector: 'DBX-DS-BUTTON[data-action="attendance_app_rej_accept"]',
+    label: "work from home requests",
+  });
+
+  console.log(`\n✅ Task approvals done. Leave: ${leaveResult.approved} approved. Time Correction: ${tcResult.approved} approved. Optional Holiday: ${ohResult.approved} approved. Work From Home: ${wfhResult.approved} approved.`);
   return {
     leave: leaveResult,
     timeCorrection: tcResult,
     optionalHoliday: ohResult,
+    workFromHome: wfhResult,
   };
 }
 

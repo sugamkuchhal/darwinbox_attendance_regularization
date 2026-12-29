@@ -2,7 +2,7 @@
 //
 // Two independent senders, because the two workflows run on different
 // schedules and have different notification rules:
-//   sendAttendanceEmail — Darwinbox: attendance + leave/TC/optional holiday
+//   sendAttendanceEmail — Darwinbox: attendance + leave/TC/optional holiday/WFH
 //   sendPaymentsEmail   — OneArvind: consultant + intern payments
 const nodemailer = require("nodemailer");
 const { AUTO_APPROVE_BELOW } = require("./expense-approval");
@@ -102,7 +102,7 @@ async function sendAttendanceEmail({ loginError, summary, taskApprovals }) {
 
   const regularized = summary?.succeeded ?? [];
   const pending     = summary?.failed ?? [];
-  const buckets     = [taskApprovals?.leave, taskApprovals?.timeCorrection, taskApprovals?.optionalHoliday];
+  const buckets     = [taskApprovals?.leave, taskApprovals?.timeCorrection, taskApprovals?.optionalHoliday, taskApprovals?.workFromHome];
   const approvedN   = buckets.reduce((n, b) => n + (b?.approved ?? 0), 0);
   const failedN     = buckets.reduce((n, b) => n + (b?.failed ?? 0), 0);
 
@@ -149,6 +149,7 @@ async function sendAttendanceEmail({ loginError, summary, taskApprovals }) {
     approvalBlock("LEAVE APPROVALS", taskApprovals?.leave, gone), ``,
     approvalBlock("TIME CORRECTIONS", taskApprovals?.timeCorrection, gone), ``,
     approvalBlock("OPTIONAL HOLIDAY REQUESTS", taskApprovals?.optionalHoliday, gone), ``,
+    approvalBlock("WORK FROM HOME REQUESTS", taskApprovals?.workFromHome, gone), ``,
     line(),
     `Darwinbox Automation`,
   ].join("\n");

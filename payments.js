@@ -11,6 +11,9 @@ const { launchBrowser } = require("./browser");
 const { approveAllConsultants } = require("./consultant-approval");
 const { approveAllExpenses } = require("./expense-approval");
 const { sendPaymentsEmail } = require("./email");
+const { installConsole } = require("./trace");
+
+installConsole();
 
 const MARKER_DIR = path.join(__dirname, ".payments-state");
 

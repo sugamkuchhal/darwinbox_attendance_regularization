@@ -67,7 +67,7 @@ async function waitForAttendanceDates(page, timeout = 8000) {
   await page.waitForFunction(() => {
     return [...document.querySelectorAll('td.primary-cell span[dir="auto"]')]
       .some(span => /^\d{2}-\d{2}-\d{4}$/.test((span.innerText || "").trim()));
-  }, { timeout });
+  }, undefined, { timeout });
   return getAttendanceDates(page);
 }
 
@@ -109,7 +109,7 @@ async function activateListView(page) {
       const clickableParent = listSvg.locator(CLICKABLE_ANCESTOR_SELECTOR).first();
       await clickFirstAvailable([clickableParent, listSvg], "List view toggle", 3000);
       // Wait for the table rows to appear instead of a fixed sleep.
-      await waitForAttendanceDates(page, 5000).catch(() => {});
+      await waitForAttendanceDates(page, 20000).catch(() => {});
     }
   } catch (err) {
     console.warn(`⚠️ List view toggle failed: ${err.message}`);
@@ -121,7 +121,12 @@ async function reloadAttendancePage(page) {
   // XHR/WebSocket connections open indefinitely, so "networkidle" frequently times out.
   // We wait for actual content (attendance date rows) to appear instead.
   await page.goto(`${DARWINBOX_URL}/ms/time/${EMPLOYEE_ID}/attendance`, { waitUntil: "domcontentloaded" });
-  await waitForAttendanceDates(page, 20000).catch(() => {});
+  // The page may open in calendar view, which has no date rows: go on as soon
+  // as either the rows or the list-view button is there.
+  await Promise.any([
+    waitForAttendanceDates(page, 30000),
+    page.locator('svg[viewBox="0 0 12 10"]').first().waitFor({ state: "visible", timeout: 30000 }),
+  ]).catch(() => {});
   await activateListView(page);
 }
 

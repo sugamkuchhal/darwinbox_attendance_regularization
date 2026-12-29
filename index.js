@@ -6,6 +6,9 @@ const { launchBrowser, login } = require("./browser");
 const { regularizeAttendance } = require("./attendance-orchestrator");
 const { approveAllLeaveRequests } = require("./leave-approval");
 const { sendAttendanceEmail } = require("./email");
+const { installConsole, annotateError } = require("./trace");
+
+installConsole();
 
 function step(n, total, label) {
   console.log(`\n${"═".repeat(40)}`);
@@ -55,6 +58,21 @@ async function run() {
 
     step(4, 4, "Summary Email");
     await sendAttendanceEmail({ loginError, summary, taskApprovals });
+
+    // Turn the run red when something failed, with the reason on the run page.
+    const buckets = [taskApprovals?.leave, taskApprovals?.timeCorrection, taskApprovals?.optionalHoliday, taskApprovals?.workFromHome];
+    const failedApprovals = buckets.reduce((n, b) => n + (b?.failed ?? 0), 0);
+    const problems = [
+      loginError && `Login failed: ${loginError}`,
+      summary?.error && `Attendance failed: ${summary.error}`,
+      summary?.failed?.length && `Attendance not regularized for ${summary.failed.length} day(s)`,
+      taskApprovals?.error && `Approvals failed: ${taskApprovals.error}`,
+      failedApprovals && `${failedApprovals} approval(s) failed`,
+    ].filter(Boolean);
+    if (problems.length) {
+      problems.forEach(annotateError);
+      process.exitCode = 1;
+    }
   } finally {
     await browser.close();
   }
