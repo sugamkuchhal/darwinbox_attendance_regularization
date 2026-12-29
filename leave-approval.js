@@ -58,7 +58,10 @@ async function extractFirstRowInfo(page, approveSelector, index = 0) {
     });
     const byHeader = {};
     heads.forEach((h, i) => { if (h && cells[i]) byHeader[h] = cells[i]; });
-    return { byHeader, cells: cells.filter((t) => t.length > 0) };
+    // Checked on the untouched row: the type is shown as a link, removed above.
+    const isWfh = [...row.querySelectorAll("td")]
+      .some((td) => /^work from home$/i.test(td.textContent.trim().replace(/\s+/g, " ")));
+    return { byHeader, isWfh, cells: cells.filter((t) => t.length > 0) };
   }, { sel: approveSelector, index });
 }
 
@@ -198,7 +201,7 @@ async function approveCategory(page, { tabName, categoryValue, approveSelector, 
 
     // Time Correction and Work From Home share one approve button, so check the
     // row really belongs to this tab before acting on it.
-    const isWfhRow = (rowInfo?.cells || []).some((c) => /^work from home$/i.test(c));
+    const isWfhRow = !!rowInfo?.isWfh;
     if (isWfhRow !== (categoryValue === "wfh_request")) {
       console.warn(`   ⚠️ Row does not belong under ${tabName} — stopping`);
       results.failed++;
