@@ -15,3 +15,8 @@ node_modules/
 
 # Payments day-marker, persisted via the Actions cache, never committed
 .payments-state/
+
+local-config.json
+last-result.txt
+logs/
+schedule-status.txt
