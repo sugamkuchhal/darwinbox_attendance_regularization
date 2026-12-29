@@ -229,11 +229,19 @@ async function approveAllLeaveRequests(page) {
     label: "optional holiday requests",
   });
 
-  console.log(`\n✅ Task approvals done. Leave: ${leaveResult.approved} approved. Time Correction: ${tcResult.approved} approved. Optional Holiday: ${ohResult.approved} approved.`);
+  const wfhResult = await approveCategory(page, {
+    tabName: "Work From Home Requests",
+    categoryValue: "wfh_request",
+    approveSelector: 'DBX-DS-BUTTON[data-action="attendance_app_rej_accept"]',
+    label: "work from home requests",
+  });
+
+  console.log(`\n✅ Task approvals done. Leave: ${leaveResult.approved} approved. Time Correction: ${tcResult.approved} approved. Optional Holiday: ${ohResult.approved} approved. Work From Home: ${wfhResult.approved} approved.`);
   return {
     leave: leaveResult,
     timeCorrection: tcResult,
     optionalHoliday: ohResult,
+    workFromHome: wfhResult,
   };
 }
 
